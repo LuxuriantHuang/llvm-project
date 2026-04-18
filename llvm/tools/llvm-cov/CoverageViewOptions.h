@@ -47,6 +47,10 @@ struct CoverageViewOptions {
   bool SkipFunctions;
   bool SkipBranches;
   bool BinaryCounters;
+  bool ExportOnlyOneSidedBranches = false;
+  bool ExportSwitchCoverageSummary = false;
+  bool ExportZeroCoveredBranches = false;
+  bool ExportSkipLowValueGuards = false;
   OutputFormat Format;
   BranchOutputType ShowBranches;
   std::string ShowOutputDirectory;

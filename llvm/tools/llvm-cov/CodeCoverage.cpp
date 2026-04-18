@@ -123,6 +123,11 @@ private:
   /// (path-equivalence).
   void remapPathNames(const CoverageMapping &Coverage);
 
+  /// Resolve user-provided source paths that did not exist locally at parse
+  /// time, such as basenames or short relative paths, against the coverage
+  /// mapping file list.
+  void resolveDeferredSourceFiles(const CoverageMapping &Coverage);
+
   /// Remove input source files which aren't mapped by \p Coverage.
   void removeUnmappedInputs(const CoverageMapping &Coverage);
 
@@ -157,6 +162,10 @@ private:
 
   /// A list of input source files.
   std::vector<std::string> SourceFiles;
+
+  /// Input source files that were not found locally when parsed. These may
+  /// still be resolvable once coverage mapping filenames are available.
+  std::vector<std::string> DeferredSourceFiles;
 
   /// In -path-equivalence mode, this maps the absolute paths from the coverage
   /// mapping data to the input source files.
@@ -233,8 +242,10 @@ void CodeCoverageTool::collectPaths(const std::string &Path) {
   if (!llvm::sys::fs::exists(Status)) {
     if (PathRemappings)
       addCollectedPath(Path);
-    else
-      warning("Source file doesn't exist, proceeded by ignoring it.", Path);
+    else {
+      DeferredSourceFiles.emplace_back(Path);
+      HadSourceFiles = true;
+    }
     return;
   }
 
@@ -484,6 +495,7 @@ std::unique_ptr<CoverageMapping> CodeCoverageTool::load() {
   }
 
   remapPathNames(*Coverage);
+  resolveDeferredSourceFiles(*Coverage);
 
   if (!SourceFiles.empty())
     removeUnmappedInputs(*Coverage);
@@ -541,6 +553,63 @@ void CodeCoverageTool::remapPathNames(const CoverageMapping &Coverage) {
     if (CovFileName != InvRemappedFilenames.end())
       Filename = CovFileName->second;
   }
+}
+
+void CodeCoverageTool::resolveDeferredSourceFiles(const CoverageMapping &Coverage) {
+  if (DeferredSourceFiles.empty())
+    return;
+
+  auto normalizePath = [](StringRef Path) -> std::string {
+    SmallString<128> NativePath(Path);
+    sys::path::native(NativePath);
+    sys::path::remove_dots(NativePath, true);
+    return std::string(NativePath);
+  };
+
+  for (const std::string &InputPath : DeferredSourceFiles) {
+    const std::string NormalizedInput = normalizePath(InputPath);
+    const StringRef InputRef(NormalizedInput);
+    const StringRef InputBase = sys::path::filename(InputRef);
+
+    std::string Match;
+    bool Ambiguous = false;
+
+    for (StringRef CoveredFile : Coverage.getUniqueSourceFiles()) {
+      const std::string NormalizedCovered = normalizePath(CoveredFile);
+      const StringRef CoveredRef(NormalizedCovered);
+
+      bool IsMatch = CoveredRef == InputRef ||
+                     (!InputBase.empty() && sys::path::filename(CoveredRef) == InputBase) ||
+                     CoveredRef.ends_with(InputRef);
+      if (!IsMatch)
+        continue;
+
+      if (Match.empty()) {
+        Match = NormalizedCovered;
+        continue;
+      }
+
+      if (Match != NormalizedCovered) {
+        Ambiguous = true;
+        break;
+      }
+    }
+
+    if (Ambiguous) {
+      warning("Source file is ambiguous, proceeded by ignoring it.", InputPath);
+      continue;
+    }
+
+    if (Match.empty()) {
+      warning("Source file doesn't exist, proceeded by ignoring it.", InputPath);
+      continue;
+    }
+
+    if (!IgnoreFilenameFilters.matchesFilename(Match))
+      SourceFiles.emplace_back(std::move(Match));
+  }
+
+  DeferredSourceFiles.clear();
 }
 
 void CodeCoverageTool::removeUnmappedInputs(const CoverageMapping &Coverage) {
@@ -800,6 +869,22 @@ int CodeCoverageTool::run(Command Cmd, int argc, const char **argv) {
   cl::opt<bool> CheckBinaryIDs(
       "check-binary-ids", cl::desc("Fail if an object couldn't be found for a "
                                    "binary ID in the profile"));
+  cl::opt<bool> ExportOnlyOneSidedBranches(
+    "json-only-one-sided-branches",
+    llvm::cl::desc("Only export branches where only one side is executed (JSON output)"),
+    llvm::cl::init(false));
+  cl::opt<bool> ExportSwitchCoverageSummary(
+    "json-switch-coverage-summary",
+    llvm::cl::desc("Export aggregated switch coverage summaries (JSON output)"),
+    llvm::cl::init(false));
+  cl::opt<bool> ExportZeroCoveredBranches(
+    "json-zero-covered-branches",
+    llvm::cl::desc("Only export branches where both sides are unexecuted (JSON output)"),
+    llvm::cl::init(false));
+  cl::opt<bool> ExportSkipLowValueGuards(
+    "json-skip-low-value-guards",
+    llvm::cl::desc("Skip obvious low-value null-guard branches during JSON export"),
+    llvm::cl::init(false));
 
   auto commandLineParser = [&, this](int argc, const char **argv) -> int {
     cl::ParseCommandLineOptions(argc, argv, "LLVM code coverage tool\n");
@@ -966,6 +1051,10 @@ int CodeCoverageTool::run(Command Cmd, int argc, const char **argv) {
     ViewOpts.ExportSummaryOnly = SummaryOnly;
     ViewOpts.NumThreads = NumThreads;
     ViewOpts.CompilationDirectory = CompilationDirectory;
+    ViewOpts.ExportOnlyOneSidedBranches = ExportOnlyOneSidedBranches;
+    ViewOpts.ExportSwitchCoverageSummary = ExportSwitchCoverageSummary;
+    ViewOpts.ExportZeroCoveredBranches = ExportZeroCoveredBranches;
+    ViewOpts.ExportSkipLowValueGuards = ExportSkipLowValueGuards;
 
     return 0;
   };
